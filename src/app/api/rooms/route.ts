@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/auth";
 import prisma from "@/lib/prisma";
-import { getDefaultRoomConflictIds, getOccupiedRoomIds } from "@/lib/scheduling";
+import { getDefaultRoomSharers, getOccupiedRoomIds } from "@/lib/scheduling";
 import type { RotationSlot } from "@prisma/client";
 
 const VALID_ROTATIONS = new Set<string>(["FLEX_1", "FLEX_2", "FLEX_3"]);
@@ -12,9 +12,10 @@ const VALID_ROTATIONS = new Set<string>(["FLEX_1", "FLEX_2", "FLEX_3"]);
  * Returns active rooms available for the given rotation(s):
  * - flexDayId given: excludes rooms occupied by another ClubSession on that
  *   same day whose rotations overlap (session-level, precise availability).
- * - rotations given without flexDayId: excludes rooms claimed as another
- *   club's default room whose default rotations overlap (day-agnostic
- *   template check, used while picking a club's recurring default room).
+ * - rotations given without flexDayId: returns every active room, each with
+ *   `sharedWith` — the names of other clubs using it as their default room in
+ *   an overlapping rotation (used while picking a club's default room). Shared
+ *   defaults are allowed; a real same-day clash is flagged on the Flex Day.
  * - neither given: returns all active rooms unfiltered.
  *
  * excludeClubId/excludeSessionId let the club/session being edited keep
@@ -35,27 +36,31 @@ export async function GET(req: NextRequest) {
     .getAll("rotations")
     .filter((r): r is RotationSlot => VALID_ROTATIONS.has(r));
 
-  let excludedRoomIds: Set<string> = new Set();
-  if (flexDayId && rotations.length > 0) {
-    excludedRoomIds = await getOccupiedRoomIds({
-      flexDayId,
-      rotations,
-      excludeSessionId,
-    });
-  } else if (rotations.length > 0) {
-    excludedRoomIds = await getDefaultRoomConflictIds({
-      rotations,
-      excludeClubId,
-    });
-  }
-
   const rooms = await prisma.room.findMany({
     where: { isActive: true },
     select: { id: true, name: true, capacity: true },
     orderBy: { name: "asc" },
   });
 
-  const available = rooms.filter((r) => !excludedRoomIds.has(r.id));
+  if (flexDayId && rotations.length > 0) {
+    const occupied = await getOccupiedRoomIds({
+      flexDayId,
+      rotations,
+      excludeSessionId,
+    });
+    return NextResponse.json(rooms.filter((r) => !occupied.has(r.id)));
+  }
 
-  return NextResponse.json(available);
+  if (rotations.length > 0) {
+    // Default-room picking: nothing is hidden. A room another club already uses
+    // as its default is still offered, labelled with who shares it — the two
+    // clubs only actually clash on a day both meet in the same block, and that
+    // is flagged on the Flex Day itself.
+    const sharers = await getDefaultRoomSharers({ rotations, excludeClubId });
+    return NextResponse.json(
+      rooms.map((r) => ({ ...r, sharedWith: sharers.get(r.id) ?? [] }))
+    );
+  }
+
+  return NextResponse.json(rooms);
 }

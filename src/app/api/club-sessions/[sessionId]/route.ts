@@ -4,8 +4,10 @@ import prisma from "@/lib/prisma";
 import { updateClubSessionPerDaySchema } from "@/lib/validations";
 import {
   SESSION_EVENTS_SELECT,
+  resyncSessionEvents,
   withdrawEvents,
 } from "@/lib/session-calendar";
+import { resolveRoomName } from "@/lib/session-event";
 import { getOccupiedRoomIds } from "@/lib/scheduling";
 import { isClubManager } from "@/lib/auth-helpers";
 import type { Role } from "@prisma/client";
@@ -16,11 +18,14 @@ async function resolveOwnerAndSession(sessionId: string, userId: string, userRol
     include: {
       club: {
         select: {
+          name: true,
+          maxCapacity: true,
           ownerId: true,
-          defaultRoom: { select: { id: true, capacity: true } },
+          defaultRoom: { select: { id: true, name: true, capacity: true } },
           cosponsorId: true,
         },
       },
+      flexDay: { select: { date: true } },
       sessionEvents: { select: SESSION_EVENTS_SELECT },
     },
   });
@@ -70,10 +75,25 @@ export async function PATCH(
   if (parsed.data.roomOverrideId) {
     const room = await prisma.room.findUnique({
       where: { id: parsed.data.roomOverrideId },
-      select: { id: true, capacity: true },
+      select: { id: true, name: true, capacity: true },
     });
     if (!room) {
       return NextResponse.json({ error: "Room not found" }, { status: 404 });
+    }
+    // Same rule as the club-scoped session route: the room must hold the
+    // session's seats. Checked against the capacity after this edit, so lowering
+    // the day's capacity and moving in one request works.
+    const seats =
+      "capacityOverride" in parsed.data
+        ? (parsed.data.capacityOverride ?? clubSession.club?.maxCapacity ?? null)
+        : (clubSession.capacityOverride ?? clubSession.club?.maxCapacity ?? null);
+    if (seats !== null && room.capacity < seats) {
+      return NextResponse.json(
+        {
+          error: `${room.name} holds ${room.capacity}, but this session has ${seats} seats. Lower the session's capacity for this day (Edit) before moving it here.`,
+        },
+        { status: 400 }
+      );
     }
   }
 
@@ -141,8 +161,29 @@ export async function PATCH(
       rotations: true,
       roomOverrideId: true,
       capacityOverride: true,
+      roomOverride: { select: { name: true } },
     },
   });
+
+  // Invites already sent (a finalized day) carry the room as their location, so
+  // a room or rotation change has to reach them too.
+  const roomChanged =
+    "roomOverrideId" in parsed.data &&
+    (parsed.data.roomOverrideId ?? null) !== clubSession.roomOverrideId;
+  const rotationsChanged = parsed.data.rotations !== undefined;
+  if ((roomChanged || rotationsChanged) && clubSession.sessionEvents.length > 0) {
+    void resyncSessionEvents({
+      events: clubSession.sessionEvents,
+      rotations: updated.rotations,
+      name: clubSession.title ?? clubSession.club?.name ?? "Session",
+      roomName: resolveRoomName({
+        roomOverride: updated.roomOverride,
+        club: clubSession.club ? { defaultRoom: clubSession.club.defaultRoom } : null,
+      }),
+      flexDayDate: clubSession.flexDay.date,
+      context: `Edited session ${sessionId}`,
+    });
+  }
 
   return NextResponse.json(updated);
 }

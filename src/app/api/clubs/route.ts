@@ -2,7 +2,10 @@ import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/auth";
 import prisma from "@/lib/prisma";
 import { createClubSchema } from "@/lib/validations";
-import { createAutoScheduledSessions, getDefaultRoomConflictIds } from "@/lib/scheduling";
+import {
+  createAutoScheduledSessions,
+  findFutureDefaultRoomClashes,
+} from "@/lib/scheduling";
 
 export async function GET() {
   const session = await auth();
@@ -73,17 +76,9 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const conflictIds = await getDefaultRoomConflictIds({
-      rotations: parsed.data.defaultRotations,
-    });
-    if (conflictIds.has(parsed.data.defaultRoomId)) {
-      return NextResponse.json(
-        {
-          error: `${room.name} is already another club's default room during one of these rotations`,
-        },
-        { status: 409 }
-      );
-    }
+    // A room that is already another club's default is allowed: the two only
+    // clash on a day both meet in the same block, and that clash is reported
+    // below and flagged on the Flex Day for an admin to resolve.
   }
 
   // Admin can assign a club to a specific teacher, or pass an explicit null to
@@ -142,5 +137,9 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  return NextResponse.json(club, { status: 201 });
+  const roomClashes = club.defaultRoomId
+    ? await findFutureDefaultRoomClashes(club.id)
+    : [];
+
+  return NextResponse.json({ ...club, roomClashes }, { status: 201 });
 }

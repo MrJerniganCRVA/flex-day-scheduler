@@ -15,7 +15,17 @@ interface Room {
   id: string;
   name: string;
   capacity: number;
+  /** Other clubs already using this room as their default in an overlapping rotation. */
+  sharedWith?: string[];
 }
+
+/** An upcoming Flex Day on which this club's default room is double-booked. */
+type RoomClash = {
+  flexDayId: string;
+  date: string;
+  rotation: RotationSlot;
+  otherSessionNames: string[];
+};
 
 /** A future session that couldn't be reshaped when the club's rotations changed. */
 type ReconcileSkip = {
@@ -106,6 +116,8 @@ export default function ClubForm({
   );
   const [cosponsorId, setCosponsorId] = useState(defaultValues?.cosponsorId ?? "");
   const [reconcile, setReconcile] = useState<ReconcileSummary | null>(null);
+  const [roomClashes, setRoomClashes] = useState<RoomClash[]>([]);
+  const [savedClubId, setSavedClubId] = useState<string | null>(null);
 
   // Clear a stale cosponsor selection if admin reassigns the owner to that same person
   useEffect(() => {
@@ -238,6 +250,15 @@ export default function ClubForm({
         deleted: club.reconcile.deleted ?? 0,
         skipped,
       });
+    }
+
+    // A shared default room is allowed, but on days both clubs meet in the same
+    // block it is double-booked. List those days rather than navigating away.
+    const clashes: RoomClash[] = club.roomClashes ?? [];
+    setRoomClashes(clashes);
+
+    if (skipped.length > 0 || clashes.length > 0) {
+      setSavedClubId(club.id);
       return;
     }
 
@@ -380,12 +401,28 @@ export default function ClubForm({
               {rooms.map((room) => (
                 <option key={room.id} value={room.id}>
                   {room.name} (capacity: {room.capacity})
+                  {room.sharedWith && room.sharedWith.length > 0
+                    ? ` — also default for ${room.sharedWith.join(", ")}`
+                    : ""}
                 </option>
               ))}
             </select>
             <p className="mt-1 text-xs text-gray-400 dark:text-gray-500">
-              This room will be used for all sessions unless overridden
+              Used for every upcoming session unless that day&apos;s room is changed.
+              Changing it later only affects upcoming Flex Days; past days keep the
+              room they used.
             </p>
+            {(() => {
+              const shared = rooms.find((r) => r.id === defaultRoomId)?.sharedWith ?? [];
+              if (shared.length === 0) return null;
+              return (
+                <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">
+                  This room is also the default for {shared.join(", ")} in an
+                  overlapping rotation. On days both clubs meet in the same block the
+                  room will be double-booked — fix it on that Flex Day&apos;s Rooms tab.
+                </p>
+              );
+            })()}
           </>
         )}
       </div>
@@ -539,6 +576,61 @@ export default function ClubForm({
         </div>
       )}
 
+      {roomClashes.length > 0 && (
+        <div className="rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 px-4 py-3">
+          <p className="text-sm font-semibold text-amber-800 dark:text-amber-200">
+            Saved. The default room is double-booked on {roomClashes.length} upcoming
+            block{roomClashes.length === 1 ? "" : "s"}:
+          </p>
+          <ul className="mt-1.5 space-y-1">
+            {roomClashes.map((c) => {
+              const label = `${new Date(c.date).toLocaleDateString("en-US", {
+                month: "short",
+                day: "numeric",
+                timeZone: "UTC",
+              })} — ${ROTATION_LABELS[c.rotation]}: shared with ${
+                c.otherSessionNames.join(", ") || "another session"
+              }`;
+              return (
+                <li
+                  key={`${c.flexDayId}-${c.rotation}`}
+                  className="text-xs text-amber-800 dark:text-amber-200"
+                >
+                  {isAdmin ? (
+                    <a
+                      href={`/admin/flex-days/${c.flexDayId}?tab=rooms`}
+                      className="underline hover:no-underline"
+                    >
+                      {label}
+                    </a>
+                  ) : (
+                    label
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+          <p className="mt-2 text-xs text-gray-600 dark:text-gray-400">
+            {isAdmin
+              ? "Open a day to move one of the sessions for that day only."
+              : "Ask an admin to move one of the sessions for those days."}
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setRoomClashes([]);
+              if (!reconcile) {
+                router.push(savedClubId ? `${returnBasePath}/${savedClubId}` : returnBasePath);
+              }
+              router.refresh();
+            }}
+            className="mt-2 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline"
+          >
+            Got it →
+          </button>
+        </div>
+      )}
+
       {reconcile && (
         <div className="rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 px-4 py-3">
           <p className="text-sm font-semibold text-amber-800 dark:text-amber-200">
@@ -577,7 +669,7 @@ export default function ClubForm({
             type="button"
             onClick={() => {
               setReconcile(null);
-              router.push(returnBasePath);
+              if (roomClashes.length === 0) router.push(returnBasePath);
               router.refresh();
             }}
             className="mt-2 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline"

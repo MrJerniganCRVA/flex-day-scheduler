@@ -12,6 +12,8 @@ import RosterOverrideControls from "@/components/admin/RosterOverrideControls";
 import DeleteSessionButton from "@/components/sessions/DeleteSessionButton";
 import { schoolTimeZone } from "@/lib/flex-day-utils";
 import { resolveRoomName } from "@/lib/session-event";
+import { findRoomClashes } from "@/lib/room-occupancy";
+import RoomAssignmentBoard from "@/components/admin/RoomAssignmentBoard";
 import { sortByLastName } from "@/lib/student-name";
 import {
   SESSION_ABSENCES_INCLUDE,
@@ -46,6 +48,7 @@ export default async function AdminFlexDayDetailPage({
               maxCapacity: true,
               ownerId: true,
               cosponsorId: true,
+              defaultRoomId: true,
               defaultRoom: { select: { name: true } },
             },
           },
@@ -121,8 +124,19 @@ export default async function AdminFlexDayDetailPage({
     take: 50,
   });
 
+  // Sessions sharing a room in the same rotation — typically two clubs with the
+  // same default room that both meet today. Flagged here because this is the
+  // page Finalize is on; fixed on the Rooms tab.
+  const roomClashes = findRoomClashes(flexDay.clubSessions);
+  const roomClashIds = new Set(roomClashes.flatMap((c) => c.sessionIds));
+
   const tabs = [
     { key: "sessions", label: "Sessions" },
+    {
+      key: "rooms",
+      label: "Rooms",
+      badge: roomClashes.length > 0 ? roomClashes.length : undefined,
+    },
     { key: "auto-assign", label: "Auto-assign" },
     ...(auditEntries.length > 0
       ? [{ key: "changes", label: `Changes (${auditEntries.length})` }]
@@ -134,6 +148,14 @@ export default async function AdminFlexDayDetailPage({
   // ?tab=changes link to a day with nothing logged also falls back.
   const tab =
     rawTab && tabs.some((t) => t.key === rawTab) ? rawTab : "sessions";
+
+  const rooms =
+    tab === "rooms"
+      ? await prisma.room.findMany({
+          select: { id: true, name: true, capacity: true, isActive: true },
+          orderBy: { name: "asc" },
+        })
+      : [];
 
   return (
     <div>
@@ -267,6 +289,15 @@ export default async function AdminFlexDayDetailPage({
                                   No room
                                 </span>
                               )}
+                              {roomClashIds.has(cs.id) && (
+                                <Link
+                                  href="?tab=rooms"
+                                  title="Another session is in the same room during the same rotation. Open the Rooms tab to move one of them for this day."
+                                  className="rounded-full bg-red-100 dark:bg-red-950/50 text-red-800 dark:text-red-200 border border-red-300 dark:border-red-700 px-2 py-0.5 text-xs font-medium hover:underline"
+                                >
+                                  Room clash
+                                </Link>
+                              )}
                               {uncovered.length > 0 && (
                                 <span
                                   title={`No teacher for ${uncovered
@@ -397,6 +428,23 @@ export default async function AdminFlexDayDetailPage({
             );
           })}
         </div>
+      )}
+
+      {/* Rooms tab — who is in which room, and per-day moves. */}
+      {tab === "rooms" && (
+        <RoomAssignmentBoard
+          isFinalized={flexDay.isFinalized}
+          rooms={rooms}
+          sessions={flexDay.clubSessions.map((cs) => ({
+            id: cs.id,
+            name: sessionLabel(cs),
+            rotations: cs.rotations,
+            roomOverrideId: cs.roomOverrideId,
+            club: cs.club ? { defaultRoomId: cs.club.defaultRoomId } : null,
+            seats: cs.capacityOverride ?? cs.club?.maxCapacity ?? null,
+            defaultRoomName: cs.club?.defaultRoom?.name ?? null,
+          }))}
+        />
       )}
 
       {/* Auto-assign tab */}

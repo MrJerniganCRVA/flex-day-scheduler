@@ -8,6 +8,7 @@ import {
   type ReconcileSkip,
 } from "@/lib/reconcile";
 import { findMissingFlexDays, type MissingFlexDay } from "@/lib/missing-sessions";
+import { findRoomClashes, occupiedRoomIds } from "@/lib/room-occupancy";
 
 export {
   desiredSessionShapes,
@@ -20,7 +21,8 @@ export {
  * Room ids occupied by another ClubSession on the given flex day whose
  * rotations overlap the given ones. Each session's occupied room resolves
  * to its roomOverrideId if set, else its club's defaultRoomId (one-off
- * sessions always carry a roomOverrideId and have no club).
+ * sessions always carry a roomOverrideId and have no club). See
+ * src/lib/room-occupancy.ts for the logic itself.
  */
 export async function getOccupiedRoomIds(params: {
   flexDayId: string;
@@ -31,37 +33,35 @@ export async function getOccupiedRoomIds(params: {
   if (rotations.length === 0) return new Set();
 
   const sessions = await prisma.clubSession.findMany({
-    where: {
-      flexDayId,
-      ...(excludeSessionId ? { id: { not: excludeSessionId } } : {}),
-      rotations: { hasSome: rotations },
-    },
+    where: { flexDayId, rotations: { hasSome: rotations } },
     select: {
+      id: true,
+      rotations: true,
       roomOverrideId: true,
       club: { select: { defaultRoomId: true } },
     },
   });
 
-  const occupied = new Set<string>();
-  for (const s of sessions) {
-    const roomId = s.roomOverrideId ?? s.club?.defaultRoomId ?? null;
-    if (roomId) occupied.add(roomId);
-  }
-  return occupied;
+  return occupiedRoomIds(sessions, rotations, excludeSessionId);
 }
 
 /**
- * Room ids already claimed as another club's default room where that
- * club's default rotations overlap the given ones. Day-agnostic — used
- * when picking a club's recurring default room/rotations, before any
- * specific flex day exists.
+ * Other clubs that use each room as their default room during an overlapping
+ * default rotation, keyed by room id. Day-agnostic — used when picking a club's
+ * recurring default room, before any specific flex day exists.
+ *
+ * Informational only. Two clubs may share a default room: one of them often
+ * does not meet on a given day (its teacher deletes that session) or runs in a
+ * different block. Where both do land in the same room and rotation, the clash
+ * is flagged on that Flex Day for an admin to resolve (findRoomClashes).
  */
-export async function getDefaultRoomConflictIds(params: {
+export async function getDefaultRoomSharers(params: {
   rotations: RotationSlot[];
   excludeClubId?: string;
-}): Promise<Set<string>> {
+}): Promise<Map<string, string[]>> {
   const { rotations, excludeClubId } = params;
-  if (rotations.length === 0) return new Set();
+  const sharers = new Map<string, string[]>();
+  if (rotations.length === 0) return sharers;
 
   const clubs = await prisma.club.findMany({
     where: {
@@ -69,10 +69,109 @@ export async function getDefaultRoomConflictIds(params: {
       defaultRoomId: { not: null },
       defaultRotations: { hasSome: rotations },
     },
-    select: { defaultRoomId: true },
+    select: { name: true, defaultRoomId: true },
+    orderBy: { name: "asc" },
   });
 
-  return new Set(clubs.map((c) => c.defaultRoomId!));
+  for (const c of clubs) {
+    const list = sharers.get(c.defaultRoomId!) ?? [];
+    list.push(c.name);
+    sharers.set(c.defaultRoomId!, list);
+  }
+  return sharers;
+}
+
+export interface DefaultRoomClash {
+  flexDayId: string;
+  date: Date;
+  rotation: RotationSlot;
+  otherSessionNames: string[];
+}
+
+/**
+ * Apply a change of a club's default room so that it only affects the future.
+ *
+ * A session with no override reads its room live from the club's default, so
+ * without this a default change silently rewrote every past session's room as
+ * well. Past sessions (flex days before today) with no override are pinned to the
+ * old default here, before the club row changes. Future sessions with no override
+ * then follow the new default; sessions an admin moved for one day keep their
+ * override.
+ *
+ * Call before updating Club.defaultRoomId. Returns how many sessions were pinned.
+ */
+export async function pinPastSessionsToRoom(params: {
+  clubId: string;
+  oldDefaultRoomId: string | null;
+}): Promise<number> {
+  const { clubId, oldDefaultRoomId } = params;
+  if (!oldDefaultRoomId) return 0;
+  const today = new Date();
+  today.setUTCHours(0, 0, 0, 0);
+  const { count } = await prisma.clubSession.updateMany({
+    where: {
+      clubId,
+      roomOverrideId: null,
+      flexDay: { date: { lt: today } },
+    },
+    data: { roomOverrideId: oldDefaultRoomId },
+  });
+  return count;
+}
+
+/**
+ * After a club's default room changed: the future flex days on which one of the
+ * club's default-following sessions now shares a room and rotation with another
+ * session, so the admin can be told which days need a fix.
+ */
+export async function findFutureDefaultRoomClashes(clubId: string): Promise<DefaultRoomClash[]> {
+  const today = new Date();
+  today.setUTCHours(0, 0, 0, 0);
+
+  const flexDays = await prisma.flexDay.findMany({
+    where: {
+      date: { gte: today },
+      isActive: true,
+      clubSessions: { some: { clubId, roomOverrideId: null } },
+    },
+    select: {
+      id: true,
+      date: true,
+      clubSessions: {
+        select: {
+          id: true,
+          title: true,
+          clubId: true,
+          rotations: true,
+          roomOverrideId: true,
+          club: { select: { name: true, defaultRoomId: true } },
+        },
+      },
+    },
+    orderBy: { date: "asc" },
+  });
+
+  const result: DefaultRoomClash[] = [];
+  for (const fd of flexDays) {
+    const mine = new Set(
+      fd.clubSessions
+        .filter((s) => s.clubId === clubId && s.roomOverrideId === null)
+        .map((s) => s.id)
+    );
+    for (const clash of findRoomClashes(fd.clubSessions)) {
+      if (!clash.sessionIds.some((id) => mine.has(id))) continue;
+      const otherSessionNames = fd.clubSessions
+        .filter((s) => clash.sessionIds.includes(s.id) && s.clubId !== clubId)
+        .map((s) => s.title ?? s.club?.name ?? "Session");
+      result.push({
+        flexDayId: fd.id,
+        date: fd.date,
+        rotation: clash.rotation,
+        otherSessionNames,
+      });
+    }
+  }
+  return result;
 }
 
 /**

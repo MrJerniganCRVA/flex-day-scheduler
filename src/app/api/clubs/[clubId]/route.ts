@@ -3,9 +3,11 @@ import { auth } from "@/auth";
 import prisma from "@/lib/prisma";
 import { updateClubSchema } from "@/lib/validations";
 import {
-  getDefaultRoomConflictIds,
+  findFutureDefaultRoomClashes,
+  pinPastSessionsToRoom,
   reconcileFutureSessions,
 } from "@/lib/scheduling";
+import { SESSION_EVENTS_SELECT, resyncSessionEvents } from "@/lib/session-calendar";
 import { isClubManager } from "@/lib/auth-helpers";
 import { isBeforeSignupOpens } from "@/lib/flex-day-utils";
 import type { Role, RotationSlot } from "@prisma/client";
@@ -80,11 +82,6 @@ export async function PUT(
   // Determine final values after update
   const finalRoomId = newRoomId !== undefined ? newRoomId : club.defaultRoomId;
   const finalMaxCapacity = newMaxCapacity !== undefined ? newMaxCapacity : club.maxCapacity;
-  const finalRotations =
-    parsed.data.defaultRotations !== undefined
-      ? parsed.data.defaultRotations
-      : club.defaultRotations;
-
   if (newRoomId !== undefined || newMaxCapacity !== undefined) {
     // If there's a room, validate capacity constraint
     if (finalRoomId && finalMaxCapacity) {
@@ -111,25 +108,11 @@ export async function PUT(
     }
   }
 
-  // If the room or rotations changed, validate the resolved room isn't
-  // already claimed by another club during one of these rotations
-  if (
-    finalRoomId &&
-    (newRoomId !== undefined || parsed.data.defaultRotations !== undefined)
-  ) {
-    const conflictIds = await getDefaultRoomConflictIds({
-      rotations: finalRotations,
-      excludeClubId: clubId,
-    });
-    if (conflictIds.has(finalRoomId)) {
-      return NextResponse.json(
-        {
-          error: "Selected room is already another club's default room during one of these rotations",
-        },
-        { status: 409 }
-      );
-    }
-  }
+  // A room that is already another club's default room is no longer refused.
+  // Clubs sharing a default only clash on a day both meet in the same block;
+  // those days are reported in the response and flagged on the Flex Day.
+  const roomChanged =
+    newRoomId !== undefined && (newRoomId ?? null) !== club.defaultRoomId;
 
   // Only admin can reassign ownership; strip ownerId from non-admin updates.
   // `ownerId: null` from an admin is meaningful — it clears the owner, making the
@@ -166,6 +149,13 @@ export async function PUT(
   const linkedChanged =
     parsed.data.linkedRotations !== undefined &&
     parsed.data.linkedRotations !== club.linkedRotations;
+
+  // A default-room change applies to the future only. Past sessions that were
+  // following the old default are pinned to it first, so history keeps the room
+  // it actually used; days moved individually keep their own room.
+  if (roomChanged) {
+    await pinPastSessionsToRoom({ clubId, oldDefaultRoomId: club.defaultRoomId });
+  }
 
   const updated = await prisma.club.update({
     where: { id: clubId },
@@ -207,7 +197,63 @@ export async function PUT(
         })
       : null;
 
-  return NextResponse.json({ ...updated, reconcile, clearedSignups });
+  // Upcoming sessions that follow the default have just moved room. Any that
+  // already have invites (a finalized day) get their location updated.
+  if (roomChanged) {
+    await resyncDefaultRoomEvents({ clubId, clubName: updated.name, defaultRoomId: updated.defaultRoomId });
+  }
+
+  const roomClashes =
+    updated.defaultRoomId && (roomChanged || rotationsChanged || linkedChanged)
+      ? await findFutureDefaultRoomClashes(clubId)
+      : [];
+
+  return NextResponse.json({ ...updated, reconcile, clearedSignups, roomClashes });
+}
+
+/**
+ * Update the calendar invites of this club's upcoming sessions that follow its
+ * default room, after the default changed. Sessions moved for the day keep their
+ * own room, and their invites are already right.
+ */
+async function resyncDefaultRoomEvents(params: {
+  clubId: string;
+  clubName: string;
+  defaultRoomId: string | null;
+}) {
+  const today = new Date();
+  today.setUTCHours(0, 0, 0, 0);
+
+  const [room, sessions] = await Promise.all([
+    params.defaultRoomId
+      ? prisma.room.findUnique({ where: { id: params.defaultRoomId }, select: { name: true } })
+      : null,
+    prisma.clubSession.findMany({
+      where: {
+        clubId: params.clubId,
+        roomOverrideId: null,
+        flexDay: { date: { gte: today } },
+        sessionEvents: { some: {} },
+      },
+      select: {
+        id: true,
+        rotations: true,
+        flexDay: { select: { date: true } },
+        sessionEvents: { select: SESSION_EVENTS_SELECT },
+      },
+    }),
+  ]);
+
+  for (const s of sessions) {
+    void resyncSessionEvents({
+      events: s.sessionEvents,
+      rotations: s.rotations,
+      name: params.clubName,
+      roomName: room?.name ?? null,
+      flexDayDate: s.flexDay.date,
+      context: `Default room change for club ${params.clubId}, session ${s.id}`,
+    });
+  }
 }
 
 /** Order-insensitive rotation-set comparison. */
