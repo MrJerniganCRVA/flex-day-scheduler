@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   findTeacherClashes,
+  isTeacherAssigned,
   resolveSessionCoverage,
   resolveSessionTeacherIds,
   rotationsExpectingTeacher,
@@ -768,5 +769,46 @@ describe("day-level absences", () => {
         .filter((c) => c.teacherId === "owner")
         .map((c) => [c.teacherId, c.rotation])
     ).toEqual([["owner", "FLEX_2"]]);
+  });
+});
+
+describe("isTeacherAssigned", () => {
+  it("is true for the owner by default in every rotation", () => {
+    expect(isTeacherAssigned(club, [], "FLEX_1", "owner")).toBe(true);
+    expect(isTeacherAssigned(club, [], "FLEX_3", "owner")).toBe(true);
+  });
+
+  it("is false for the owner in a rotation an admin gave to someone else", () => {
+    const rows = [row("FLEX_2", "sub1", null)];
+    expect(isTeacherAssigned(club, rows, "FLEX_2", "owner")).toBe(false);
+    expect(isTeacherAssigned(club, rows, "FLEX_1", "owner")).toBe(true);
+  });
+
+  it("is true for a covering teacher only in the rotation they cover", () => {
+    const rows = [row("FLEX_2", "sub1", null)];
+    expect(isTeacherAssigned(club, rows, "FLEX_2", "sub1")).toBe(true);
+    expect(isTeacherAssigned(club, rows, "FLEX_1", "sub1")).toBe(false);
+    expect(isTeacherAssigned(club, rows, "FLEX_3", "sub1")).toBe(false);
+  });
+
+  it("is false for the owner when T1 was cleared", () => {
+    expect(
+      isTeacherAssigned(club, [row("FLEX_1", null, null, false, true)], "FLEX_1", "owner")
+    ).toBe(false);
+  });
+
+  it("counts the cosponsor as assigned", () => {
+    expect(isTeacherAssigned(club, [], "FLEX_1", "cosponsor")).toBe(true);
+  });
+
+  it("ignores absences: the rotation is still theirs to undo", () => {
+    // Absences are not a parameter at all; this documents the intent next to
+    // resolveSessionCoverage, which would drop them.
+    expect(
+      resolveSessionCoverage(club, [], "FLEX_1", [
+        { teacherId: "owner", rotation: "FLEX_1" },
+      ]).primaryTeacherId
+    ).toBeNull();
+    expect(isTeacherAssigned(club, [], "FLEX_1", "owner")).toBe(true);
   });
 });

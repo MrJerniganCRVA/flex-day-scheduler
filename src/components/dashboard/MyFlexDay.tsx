@@ -6,11 +6,14 @@ import type { RotationSlot } from "@prisma/client";
 import SessionAttendanceForm from "@/components/sessions/SessionAttendanceForm";
 import RotationClashNotice from "@/components/sessions/RotationClashNotice";
 import OutToggle from "@/components/sessions/OutToggle";
+import StepBackUndo from "@/components/sessions/StepBackUndo";
 import {
   SESSION_ABSENCES_INCLUDE,
   SESSION_COVERAGE_SELECT,
   findTeacherClashes,
+  isTeacherAssigned,
   sessionPlacement,
+  sessionRef,
 } from "@/lib/coverage";
 import { mySessionsFilter } from "@/lib/my-sessions";
 import { sortByLastName } from "@/lib/student-name";
@@ -169,12 +172,37 @@ export default async function MyFlexDay({
   today.setUTCHours(0, 0, 0, 0);
   const isToday = nextFlexDay.date.getTime() === today.getTime();
 
-  const hasSessions = nextFlexDay.clubSessions.length > 0;
-
-  const coveredRotations = new Set(
-    nextFlexDay.clubSessions.flatMap((cs) => cs.rotations)
+  // What this person actually has in each rotation.
+  //
+  // The query above returns every session they are *attached to*, which for a
+  // linked session spans all its rotations — so a teacher brought in to cover
+  // only the second block, or an owner an admin replaced for one block, used to
+  // see the club in every column. Only rotations where they resolve as T1/T2 are
+  // theirs. Of those, ones they stepped back from collapse to a one-line note
+  // (with undo) rather than a full card and roster for a room they won't be in.
+  // Person-level "out" is not subtracted here: that column stays dimmed with
+  // its own undo in the header, as before.
+  const bySlot = new Map(
+    ALL_ROTATIONS.map((slot: RotationSlot) => {
+      const mine = nextFlexDay.clubSessions.filter(
+        (cs) =>
+          cs.rotations.includes(slot) &&
+          isTeacherAssigned(sessionRef(cs), cs.rotationCoverage, slot, userId)
+      );
+      return [
+        slot,
+        {
+          active: mine.filter((cs) => !iAmAbsentFrom(cs, slot)),
+          steppedBack: mine.filter((cs) => iAmAbsentFrom(cs, slot)),
+        },
+      ] as const;
+    })
   );
-  const fullyBooked = ALL_ROTATIONS.every((r) => coveredRotations.has(r));
+
+  const hasSessions = [...bySlot.values()].some((b) => b.active.length > 0);
+  const fullyBooked = ALL_ROTATIONS.every(
+    (r) => (bySlot.get(r)?.active.length ?? 0) > 0
+  );
 
   return (
     <section>
@@ -245,9 +273,7 @@ export default async function MyFlexDay({
 
         <div className="grid gap-4 sm:grid-cols-3">
           {ALL_ROTATIONS.map((slot: RotationSlot) => {
-            const sessions = nextFlexDay.clubSessions.filter((cs) =>
-              cs.rotations.includes(slot)
-            );
+            const { active: sessions, steppedBack } = bySlot.get(slot)!;
 
             const outHere = myOutRotations.has(slot);
 
@@ -313,26 +339,18 @@ export default async function MyFlexDay({
                   )}
 
                   <div className="divide-y divide-gray-100 dark:divide-gray-700/50">
-                    {sessions.length === 0 ? (
+                    {sessions.length === 0 && steppedBack.length === 0 ? (
                       <p className="px-4 py-4 text-sm text-gray-400 dark:text-gray-500 italic">
                         Not scheduled
                       </p>
                     ) : (
-                      sessions.map((cs) => {
-                        const absentHere = iAmAbsentFrom(cs, slot);
+                      <>
+                      {sessions.map((cs) => {
                         return (
-                          <div
-                            key={cs.id}
-                            className={`px-4 py-4 ${absentHere ? "opacity-60" : ""}`}
-                          >
+                          <div key={cs.id} className="px-4 py-4">
                             <div className="flex items-start justify-between gap-2 mb-1">
                               <div className="font-medium text-gray-900 dark:text-white text-sm">
                                 {cs.club?.name ?? cs.title ?? "Session"}
-                                {absentHere && (
-                                  <span className="ml-1.5 rounded-full border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
-                                    Not attending
-                                  </span>
-                                )}
                               </div>
                               <span className="shrink-0 text-xs font-medium text-gray-500 dark:text-gray-400 tabular-nums">
                                 {cs._count.signups}/{cs.capacityOverride ?? cs.club?.maxCapacity ?? 0}
@@ -403,7 +421,16 @@ export default async function MyFlexDay({
                             )}
                           </div>
                         );
-                      })
+                      })}
+                      {steppedBack.map((cs) => (
+                        <StepBackUndo
+                          key={cs.id}
+                          sessionId={cs.id}
+                          rotation={slot}
+                          name={cs.club?.name ?? cs.title ?? "Session"}
+                        />
+                      ))}
+                      </>
                     )}
                   </div>
                 </div>

@@ -6,7 +6,13 @@ import { ALL_ROTATIONS, ROTATION_LABELS } from "@/types";
 import { resolveRoomName } from "@/lib/session-event";
 import { mySessionsFilter } from "@/lib/my-sessions";
 import { sortByLastName } from "@/lib/student-name";
-import { SESSION_ABSENCES_INCLUDE, sessionAbsences } from "@/lib/coverage";
+import {
+  SESSION_ABSENCES_INCLUDE,
+  SESSION_COVERAGE_SELECT,
+  isTeacherAssigned,
+  sessionAbsences,
+  sessionRef,
+} from "@/lib/coverage";
 import PrintButton from "@/components/print/PrintButton";
 
 /**
@@ -38,9 +44,12 @@ const SESSION_INCLUDE = {
     select: {
       name: true,
       maxCapacity: true,
+      ownerId: true,
+      cosponsorId: true,
       defaultRoom: { select: { name: true } },
     },
   },
+  rotationCoverage: { select: SESSION_COVERAGE_SELECT },
   ...SESSION_ABSENCES_INCLUDE,
   signups: {
     select: {
@@ -120,7 +129,8 @@ export default async function PrintRostersPage({
    * two roll calls, in two rooms' worth of time, and the second page is the one
    * that gets marked up at the second bell.
    *
-   * Rotations this person has stepped back from, or is out for, are left out. The page exists to
+   * Rotations this person is not the assigned teacher for (someone else covers
+   * them), has stepped back from, or is out for, are left out. The page exists to
    * be carried into a room they will be in; a roster for a session someone else
    * is covering is a page to throw away. That reasoning is about *my* day, so a
    * single session asked for by id prints every rotation it runs in.
@@ -131,9 +141,15 @@ export default async function PrintRostersPage({
         (cs) =>
           cs.rotations.includes(rotation) &&
           (sessionId !== null ||
-            !sessionAbsences(cs).some(
-              (a) => a.teacherId === userId && a.rotation === rotation
-            ))
+            (isTeacherAssigned(
+              sessionRef(cs),
+              cs.rotationCoverage,
+              rotation,
+              userId
+            ) &&
+              !sessionAbsences(cs).some(
+                (a) => a.teacherId === userId && a.rotation === rotation
+              )))
       )
       .map((cs) => ({ rotation, session: cs }))
   );

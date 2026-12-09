@@ -198,6 +198,32 @@ export function resolveSessionTeacherIds(
 }
 
 /**
+ * Whether `teacherId` is this session's T1 or T2 for `rotation`, **ignoring
+ * absences**.
+ *
+ * A teacher's own Flex Day must tell apart two different things: a rotation that
+ * simply isn't theirs (an admin gave it to someone else, or they were only
+ * brought in to cover another rotation of a linked session), which should not
+ * appear at all; and a rotation that is theirs but which they have stepped back
+ * from or are out for, which still appears so they can undo it. Absences are
+ * left out here so callers can make that distinction themselves.
+ */
+export function isTeacherAssigned(
+  session: CoverageSessionRef | null | undefined,
+  rows: CoverageRow[],
+  rotation: RotationSlot,
+  teacherId: string
+): boolean {
+  const { primaryTeacherId, secondaryTeacherId } = resolveSessionCoverage(
+    session,
+    rows,
+    rotation,
+    []
+  );
+  return primaryTeacherId === teacherId || secondaryTeacherId === teacherId;
+}
+
+/**
  * Rotations of this session where `teacherId` is expected to be present.
  *
  * Used by the teacher dashboard to detect double-booking: a teacher expected in
