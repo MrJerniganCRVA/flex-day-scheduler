@@ -675,3 +675,7 @@ logic where a silent error is most expensive: the DST-aware signup deadline math
 dashboard, coverage resolution, environment validation, and the club
 authorization predicate. CI (`.github/workflows/ci.yml`) runs lint, typecheck,
 tests, and `prisma validate` on every push.
+
+## License
+
+Copyright (c) 2026 Zachary Jernigan. All rights reserved. This code may not be used, copied, changed or distributed without written permission. See [LICENSE](LICENSE).
